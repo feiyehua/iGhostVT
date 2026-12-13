@@ -1,15 +1,7 @@
 import Combine
 import UIKit
 
-/// Updating paired Macs from the Mac's Accessible Devices, several at once:
-/// every chosen device is asked to check, the person confirms once for all
-/// that have an update, and each then downloads, checks and installs on its
-/// own (`MacUpdater`), its progress on its own row. A device that is up to
-/// date, or cannot update itself, says so on its row and is left alone.
-///
-/// The Mac does the work and this only asks, as `HostUpdateFlow` does for
-/// one device in alerts; it outlives the sheet, so closing it stops
-/// nothing, and opening it again shows where each device is.
+/// Coordinates batch self-updates across paired Macs, surviving sheet dismissal.
 @MainActor
 final class HostUpdateBatch: ObservableObject {
     static let shared = HostUpdateBatch()
@@ -17,61 +9,30 @@ final class HostUpdateBatch: ObservableObject {
     enum Phase: Equatable {
         case checking
         case upToDate(version: String)
-        /// Found and waiting for the person's go, or left for later.
         case available(version: String)
-        /// The host cannot update itself; `message` says why, in its words.
         case unsupported(message: String)
         case downloading(version: String, fraction: Double)
         case verifying(version: String)
         case installing(version: String)
-        /// In place; the host's iGhostVT is restarting.
         case restarting(version: String)
         case updated(version: String)
-        /// It stopped answering after the swap and has not come back yet:
-        /// most likely still restarting.
         case unconfirmed(version: String)
         case failed(message: String)
 
-        /// Still moving: the row shows progress and the batch waits.
         var isBusy: Bool {
             switch self {
             case .checking, .downloading, .verifying, .installing, .restarting: true
             default: false
             }
         }
-
-        /// How far along an install is, for the overall bar; nil for a
-        /// phase that is no install.
-        var installFraction: Double? {
-            switch self {
-            case let .downloading(_, fraction): 0.75 * min(max(fraction, 0), 1)
-            case .verifying: 0.8
-            case .installing: 0.88
-            case .restarting: 0.95
-            case .updated, .unconfirmed: 1
-            default: nil
-            }
-        }
     }
 
     @Published private(set) var phases: [String: Phase] = [:]
-    /// Each host's current run: a newer run, or Cancel, retires the one
-    /// before, whose asks then change nothing.
     private var runs: [String: Int] = [:]
     private var nextRun = 0
-    /// The hosts that began installing since nothing was last moving: the
-    /// overall bar measures these, not what finished before, and one that
-    /// failed counts as done rather than pulling the bar back.
-    private var installs: Set<String> = []
-    /// A check is running, or its confirmation is up: a second one would
-    /// take that alert's place, and alerts do not stack.
     @Published private(set) var isAsking = false
-    /// Which check `isAsking` belongs to: Cancel ends it at once, and the
-    /// check's own end then leaves a newer one alone.
     private var asking = 0
-    /// The confirmation on its way or on screen. Held here: the presenter
-    /// keeps only a weak reference while another alert is up, and an alert
-    /// nothing held was gone by the time it could show.
+    /// Retained here because the alert queue only holds a weak reference while waiting for another alert.
     private var confirmation: AlertViewController?
     private var observer: NSObjectProtocol?
 
@@ -89,38 +50,9 @@ final class HostUpdateBatch: ObservableObject {
                 for hostID in self.phases.keys where !paired.contains(hostID) {
                     self.runs.removeValue(forKey: hostID)
                     self.phases.removeValue(forKey: hostID)
-                    self.installs.remove(hostID)
                 }
             }
         }
-    }
-
-    /// Whether anything is still moving.
-    var isBusy: Bool {
-        phases.values.contains(where: \.isBusy)
-    }
-
-    /// Whether Cancel can stop something: a check, a download or a
-    /// signature check. Past that the host is replacing itself.
-    var isCancellable: Bool {
-        phases.values.contains(where: Self.isCancellable)
-    }
-
-    /// The overall bar: how far the installs of this batch have come, nil
-    /// while none is under way (a check alone has no measure).
-    var overallFraction: Double? {
-        guard installingCount > 0 else { return nil }
-        let fractions = installs.map { phases[$0]?.installFraction ?? 1 }
-        return fractions.reduce(0, +) / Double(fractions.count)
-    }
-
-    /// How many hosts are installing right now.
-    var installingCount: Int {
-        installs.filter { phases[$0]?.isBusy == true }.count
-    }
-
-    var isChecking: Bool {
-        phases.values.contains(.checking)
     }
 
     // MARK: - Running
@@ -131,9 +63,6 @@ final class HostUpdateBatch: ObservableObject {
     func update(_ hostIDs: [String], in window: UIWindow?) {
         let hostIDs = hostIDs.filter { phases[$0]?.isBusy != true }
         guard !hostIDs.isEmpty, !isAsking else { return }
-        if !isBusy {
-            installs.removeAll()
-        }
         asking += 1
         let ask = asking
         isAsking = true
@@ -142,8 +71,6 @@ final class HostUpdateBatch: ObservableObject {
             nextRun += 1
             runs[hostID] = nextRun
             phases[hostID] = .checking
-            // Checking again is not installing: out of the overall bar.
-            installs.remove(hostID)
             started.append((hostID, nextRun))
         }
         // Weak: a Settings window closed meanwhile must not take the alert
@@ -160,8 +87,8 @@ final class HostUpdateBatch: ObservableObject {
                     }
                 }
             }
-            // Cancel retires a run that found an update too, and a host
-            // asked again or forgotten meanwhile is no longer this one's.
+            // A host asked again or forgotten meanwhile is no longer this
+            // check's.
             found = found.filter { isCurrent($0.hostID, $0.run) && phases[$0.hostID] == .available(version: $0.version) }
             guard ask == asking else { return }
             guard !found.isEmpty else {
@@ -172,62 +99,6 @@ final class HostUpdateBatch: ObservableObject {
             let order = PairedRemoteHostStore.hosts.map(\.id)
             found.sort { (order.firstIndex(of: $0.hostID) ?? .max) < (order.firstIndex(of: $1.hostID) ?? .max) }
             confirm(found, in: window, ask: ask)
-        }
-    }
-
-    /// Stops every check and download it can, and the confirmation the
-    /// checks were heading for; a host already replacing itself carries on.
-    /// The host has the last word: one that got past the point of no return
-    /// before the cancel reached it is followed again.
-    func cancel() {
-        // The check's confirmation is off too: the buttons come back now,
-        // not once the asks still out have timed out.
-        asking += 1
-        isAsking = false
-        for (hostID, phase) in phases {
-            if case .available = phase {
-                // Found while others still checked: no alert for it now.
-                runs.removeValue(forKey: hostID)
-            }
-            guard Self.isCancellable(phase) else { continue }
-            runs.removeValue(forKey: hostID)
-            phases.removeValue(forKey: hostID)
-            installs.remove(hostID)
-            Task {
-                // The row is gone, so the cancel has to land: a link that
-                // drops it is tried again, and a host that never hears it
-                // may still be updating, which the row then says.
-                var status: HostUpdateStatus?
-                for attempt in 0 ..< 3 where status == nil {
-                    if attempt > 0 {
-                        try? await Task.sleep(nanoseconds: 1_500_000_000)
-                    }
-                    guard runs[hostID] == nil else { return }
-                    status = await HostUpdateClient.ask(at: .remote(hostID: hostID), cancel: true)
-                }
-                guard runs[hostID] == nil else { return }
-                guard let status else {
-                    phases[hostID] = .failed(message: Self.noAnswer(hostID))
-                    return
-                }
-                switch status.state {
-                case .installing, .installed:
-                    let version = status.latestVersion ?? ""
-                    nextRun += 1
-                    let run = nextRun
-                    runs[hostID] = run
-                    installs.insert(hostID)
-                    if status.state == .installed {
-                        phases[hostID] = .restarting(version: version)
-                        await settle(hostID, run: run, version: version)
-                    } else {
-                        phases[hostID] = .installing(version: version)
-                        await finishInstall(hostID, run: run, version: version, from: status)
-                    }
-                default:
-                    break
-                }
-            }
         }
     }
 
@@ -242,13 +113,6 @@ final class HostUpdateBatch: ObservableObject {
                 return true
             }
             return entry.value.isBusy
-        }
-    }
-
-    private static func isCancellable(_ phase: Phase) -> Bool {
-        switch phase {
-        case .checking, .downloading, .verifying: true
-        default: false
         }
     }
 
@@ -277,7 +141,6 @@ final class HostUpdateBatch: ObservableObject {
             // Already installing for someone else (its own menu, another
             // device): followed on its own, so the others' confirmation
             // does not wait for its download.
-            installs.insert(hostID)
             show(status, for: hostID)
             Task { await finishInstall(hostID, run: run, version: status.latestVersion ?? "", from: status) }
             return nil
@@ -300,7 +163,6 @@ final class HostUpdateBatch: ObservableObject {
             // Someone else's install got there first: see it through, and
             // do not hold the others' confirmation for it.
             let version = status.latestVersion ?? ""
-            installs.insert(hostID)
             phases[hostID] = .restarting(version: version)
             Task { await settle(hostID, run: run, version: version) }
         default:
@@ -374,10 +236,9 @@ final class HostUpdateBatch: ObservableObject {
     private func install(_ item: Found) {
         let hostID = item.hostID
         let version = item.version
-        // Asked again, or cancelled, since the check: leave it.
+        // Asked again since the check: leave it.
         guard isCurrent(hostID, item.run), phases[hostID] == .available(version: version) else { return }
         let run = item.run
-        installs.insert(hostID)
         phases[hostID] = .downloading(version: version, fraction: 0)
         Task {
             await finishInstall(hostID, run: run, version: version, from: HostUpdateClient.ask(at: .remote(hostID: hostID), install: true))
@@ -444,48 +305,23 @@ final class HostUpdateBatch: ObservableObject {
         phases[hostID] = .unconfirmed(version: version)
     }
 
-    /// Asks again until the state settles, keeping the row in step. Nil
-    /// when the host stops answering (two misses in a row) or the run was
-    /// retired. `untilInstalling` returns as soon as the host is
-    /// installing, for a check that should not wait for it.
     private func follow(
         _ hostID: String,
         run: Int,
         _ first: HostUpdateStatus?,
         untilInstalling: Bool = false,
     ) async -> HostUpdateStatus? {
-        var status = first
-        var misses = 0
-        while isCurrent(hostID, run) {
-            if let status, !status.state.isBusy || untilInstalling && Self.isInstalling(status.state) {
-                return status
-            }
-            if let status {
-                misses = 0
-                show(status, for: hostID)
-            } else {
-                misses += 1
-                if misses >= 2 {
-                    return nil
-                }
-            }
-            try? await Task.sleep(nanoseconds: pollInterval)
-            guard isCurrent(hostID, run) else { break }
-            status = await HostUpdateClient.ask(at: .remote(hostID: hostID))
-        }
-        // Retired by Cancel while an ask was on its way: an install the host
-        // began after the cancel reached it is stopped now, before it gets
-        // to the swap. Never for a host asked again since — that answer may
-        // be its new, confirmed install.
-        if runs[hostID] == nil, let status, status.state == .downloading || status.state == .verifying {
-            Task.detached { _ = await HostUpdateClient.ask(at: .remote(hostID: hostID), cancel: true) }
-        }
-        return nil
+        await HostUpdateClient.follow(
+            first,
+            at: .remote(hostID: hostID),
+            interval: { self.pollInterval },
+            shouldContinue: { self.isCurrent(hostID, run) },
+            isSettled: { !$0.state.isBusy || (untilInstalling && Self.isInstalling($0.state)) },
+            onUpdate: { self.show($0, for: hostID) },
+        )
     }
 
-    /// Every ask is a connection of its own, through the relay as often as
-    /// not, and the relay takes 60 a host's address in ten seconds: the
-    /// more devices are followed, the slower each one is asked.
+    /// Scales poll spacing with concurrent hosts to stay under the relay's 60 req/10s rate limit.
     private var pollInterval: UInt64 {
         let followed = max(phases.values.filter(\.isBusy).count, 1)
         let seconds = max(1.0, 0.4 * Double(followed))

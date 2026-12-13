@@ -5,10 +5,7 @@
 
 import UIKit
 
-/// The actions the main menu dispatches, resolved through the responder
-/// chain. `TerminalWindow` implements them for its own tabs, so a command
-/// always lands in the window that has focus — the Mac's menu bar and the
-/// iPad's hold-⌘ overlay both read this one list.
+/// Main-menu actions resolved through the responder chain by `TerminalWindow`.
 @MainActor
 @objc protocol AppCommandResponder {
     func newTab(_ sender: Any?)
@@ -30,8 +27,7 @@ import UIKit
     func clearScreen(_ sender: Any?)
     func showNextTab(_ sender: Any?)
     func showPreviousTab(_ sender: Any?)
-    /// `sender` is a `UICommand` whose `propertyList` is the tab index;
-    /// `AppMenus.lastTabIndex` means the last tab, whatever the count.
+    /// `propertyList` is the tab index, or `AppMenus.lastTabIndex` for the last tab.
     func selectTab(_ sender: Any?)
     func toggleTabLock(_ sender: Any?)
     func toggleKeyboardLock(_ sender: Any?)
@@ -41,31 +37,13 @@ import UIKit
     func findSelection(_ sender: Any?)
 }
 
-/// The app's menu bar, following the platform's own bindings: Terminal.app
-/// and Safari for tabs and windows, Ghostty for the terminal itself.
-///
-/// Where two conventions coexist, both keys work and the menu shows the one
-/// Apple's apps print — ⌘T for New Tab with ⌘N as a hidden alias, ⌃Tab for
-/// Next Tab on Mac and ⌘→ on iPad, ⌃⌘S (the AppKit standard) for the sidebar with
-/// Safari's ⇧⌘L hidden. A hidden command still fires; it is only kept out of
-/// the menu and the overlay so each action reads with a single key. Close
-/// Tab has no ⌘⌫ alias: in a terminal that key deletes to the line start.
-///
-/// The titles and chords live in `KeyShortcuts`, the one list this menu,
-/// the terminal view's interception, and Settings ▸ Shortcuts all read. A
-/// command the user switched off is built as a plain `UICommand`: still
-/// in the menu, no key beside it, so the menu bar and the hold-⌘ overlay
-/// claim nothing the terminal now gets.
-///
-/// Main-actor isolated, as `UIMenuBuilder` and every element it takes are;
-/// the one entry point is `buildMenu(with:)`, which already runs there.
 @MainActor
 enum AppMenus {
-    /// `propertyList` of the Go to Tab command that means "the last tab".
-    /// Nonisolated: a plain constant a validator may read from anywhere.
     nonisolated static let lastTabIndex = -1
 
     static func install(into builder: UIMenuBuilder) {
+        removeReplacedItems(from: builder)
+        KeyShortcuts.systemChords = systemChords(in: builder)
         installFileMenu(into: builder)
         installFindMenu(into: builder)
         installSettings(into: builder)
@@ -76,24 +54,37 @@ enum AppMenus {
         installWindowMenu(into: builder)
     }
 
-    // MARK: - File
-
-    /// The system File menu's New (⌘N) opens a window and its Close (⌘W)
-    /// closes one; in a tabbed terminal both keys belong to the tab. And
-    /// because the app opens one document type — a relay configuration —
-    /// Catalyst hands it a document app's File menu too (Open…, Open
-    /// Recent, Duplicate, Move, Rename…, Export As…), none of which means
-    /// anything for a terminal; the file is opened from the Finder or from
-    /// Settings, so those go.
-    private static func installFileMenu(into builder: UIMenuBuilder) {
-        var removed: [UIMenu.Identifier] = [.newScene, .close, .open, .openRecent]
+    /// Must run before inserts; `UIMenuBuilder` drops any inserted group conflicting with a system item's key.
+    private static func removeReplacedItems(from builder: UIMenuBuilder) {
+        var removed: [UIMenu.Identifier] = [.newScene, .close, .open, .openRecent, .sidebar]
         if #available(iOS 16.0, *) {
             removed.append(.document)
         }
         for identifier in removed where builder.menu(for: identifier) != nil {
             builder.remove(menu: identifier)
         }
+        for identifier in [UIMenu.Identifier.find, .preferences] where builder.menu(for: identifier) != nil {
+            builder.replaceChildren(ofMenu: identifier) { _ in [] }
+        }
+    }
 
+    private static func systemChords(in builder: UIMenuBuilder) -> [KeyChord: String] {
+        guard let root = builder.menu(for: .root) else { return [:] }
+        var found: [KeyChord: String] = [:]
+        var pending: [UIMenuElement] = [root]
+        while let element = pending.popLast() {
+            if let menu = element as? UIMenu {
+                pending.append(contentsOf: menu.children)
+            } else if let command = element as? UIKeyCommand, let input = command.input {
+                found[KeyChord(keyCommandInput: input, KeyChord.Modifiers(command.modifierFlags)).normalized] = command.title
+            }
+        }
+        return found
+    }
+
+    // MARK: - File
+
+    private static func installFileMenu(into builder: UIMenuBuilder) {
         let newGroup = UIMenu(
             title: "",
             identifier: UIMenu.Identifier("wiki.qaq.iGhostVT.file.new"),
@@ -130,27 +121,10 @@ enum AppMenus {
         builder.insertSibling(exportGroup, afterMenu: closeGroup.identifier)
     }
 
-    /// New Tab on ▸ the paired devices on the network (remote access) ▸ a
-    /// fresh shell, one in a directory a tab here was in on that device, or
-    /// one of the terminals the device has open. Fewer than three devices
-    /// are listed inline under their names, more each get a submenu. With
-    /// none nearby it says so and points at the settings that pair one.
-    ///
-    /// Worked out each time the menu opens (`uncached`), from what the
-    /// catalog holds then — nothing here is fulfilled late, which is what
-    /// crashed 1.4.1 (`NewTabMenuElements.openTerminals`) — and the Mac's
-    /// menu bar keeps a deferred element's first answer whatever it was
-    /// told, so `RemoteSessionCatalog` also rebuilds the main menu whenever
-    /// that knowledge changes (`setNeedsRebuild`), the answers the opening
-    /// asked for included. Without that the first opening, made before
-    /// Bonjour had found anything, said No Paired Devices for the rest of
-    /// the run.
+    /// Completed synchronously (late fulfillment crashes); `RemoteSessionCatalog` triggers
+    /// `setNeedsRebuild` on changes because Catalyst caches the first answer.
     private static func remoteTabMenu() -> UIMenu {
         let devices = UIDeferredMenuElement.uncached { completion in
-            // The devices are asked as the menu opens, as the window's own
-            // new-tab menu does (`NewTabMenuElements`), so what it lists is
-            // what they hold now rather than at the last poll; the list of
-            // devices itself is this one's and shows at once.
             MainActor.assumeIsolated {
                 NewTabMenuElements.askRemoteDevices()
                 completion(remoteTabMenuItems())
@@ -231,7 +205,6 @@ enum AppMenus {
 
     // MARK: - Settings
 
-    /// ⌘, in the application menu, where every Mac app keeps it.
     private static func installSettings(into builder: UIMenuBuilder) {
         let settings = UIMenu(
             title: "",
@@ -251,9 +224,6 @@ enum AppMenus {
     }
 
     #if targetEnvironment(macCatalyst)
-        /// Check for Updates… under About, where Mac apps keep it — the
-        /// Mac's only way in. Its title is the check's progress
-        /// (`AppDelegate.validate`).
         private static func installUpdateCheck(into builder: UIMenuBuilder) {
             let check = UICommand(
                 title: String(localized: "Check for Updates… (menu)"),
@@ -273,17 +243,11 @@ enum AppMenus {
     // MARK: - View
 
     private static func installViewMenu(into builder: UIMenuBuilder) {
-        // Catalyst's own Show Sidebar item targets a split view controller
-        // this app does not have; ours takes its place and its key.
-        if builder.menu(for: .sidebar) != nil {
-            builder.remove(menu: .sidebar)
-        }
         let chrome = UIMenu(
             title: "",
             identifier: UIMenu.Identifier("wiki.qaq.iGhostVT.view.chrome"),
             options: .displayInline,
             children: [
-                // The title is rewritten by `validate(_:)` to say Show or Hide.
                 command(#selector(AppCommandResponder.toggleTabSidebar(_:))),
                 hidden(#selector(AppCommandResponder.toggleTabSidebar(_:))),
                 command(#selector(AppCommandResponder.toggleTabSwitcher(_:))),
@@ -340,8 +304,6 @@ enum AppMenus {
         var lockChildren: [UIMenuElement] = [
             command(#selector(AppCommandResponder.toggleTabLock(_:))),
         ]
-        // The keyboard lock is not offered on the Mac (`TabContextMenu`
-        // has the reasoning); the menu item and its ⌥⌘K go with it.
         #if !targetEnvironment(macCatalyst)
             lockChildren.append(command(#selector(AppCommandResponder.toggleKeyboardLock(_:))))
         #endif
@@ -369,39 +331,27 @@ enum AppMenus {
 
     // MARK: - Helpers
 
-    /// The listed item for an action: its key command while its switch is
-    /// on, a keyless `UICommand` while it is off.
     private static func command(_ action: Selector, propertyList: Int? = nil) -> UICommand {
         let shortcut = KeyShortcuts.shortcut(action, propertyList: propertyList)
-        guard shortcut.isEnabled else {
+        guard let chord = shortcut.chord else {
             return UICommand(title: shortcut.title, action: action, propertyList: propertyList)
         }
         let keyCommand = UIKeyCommand(
             title: shortcut.title,
             action: action,
-            input: shortcut.input,
-            modifierFlags: shortcut.modifiers,
+            input: chord.keyCommandInput,
+            modifierFlags: chord.modifiers.keyModifierFlags,
             propertyList: propertyList,
         )
         #if !targetEnvironment(macCatalyst)
-            if shortcut.input == UIKeyCommand.inputLeftArrow || shortcut.input == UIKeyCommand.inputRightArrow {
+            if chord.keyCommandInput == UIKeyCommand.inputLeftArrow || chord.keyCommandInput == UIKeyCommand.inputRightArrow {
                 keyCommand.wantsPriorityOverSystemBehavior = true
             }
         #endif
         return keyCommand
     }
 
-    /// An alias key: fires the same action, never listed — and nothing at
-    /// all while its twin's switch is off.
-    ///
-    /// `UIMenuBuilder` rejects two commands with the same action unless a
-    /// `propertyList` tells them apart — inserting the alias next to its
-    /// listed twin otherwise throws at launch ("Inserted elements contain
-    /// duplicates"). The value only has to differ from the twin's `nil`;
-    /// `TerminalWindow` reads a `propertyList` as an `Int` tab index and
-    /// ignores this string.
-    /// What a hidden alias carries, so an action can tell its alias key
-    /// from its listed one (⌘N from ⌘T).
+    /// Distinguishes hidden alias commands so `UIMenuBuilder` accepts duplicate action selectors.
     static let aliasPropertyList = "alias"
 
     private static func hidden(_ action: Selector) -> UIKeyCommand? {
@@ -410,12 +360,12 @@ enum AppMenus {
 
     private static func hiddenCommands(_ action: Selector) -> [UIKeyCommand] {
         KeyShortcuts.aliases(for: action).enumerated().compactMap { index, shortcut in
-            guard shortcut.isEnabled else { return nil }
+            guard let chord = shortcut.chord else { return nil }
             return UIKeyCommand(
                 title: "",
                 action: action,
-                input: shortcut.input,
-                modifierFlags: shortcut.modifiers,
+                input: chord.keyCommandInput,
+                modifierFlags: chord.modifiers.keyModifierFlags,
                 propertyList: index == 0 ? aliasPropertyList : "\(aliasPropertyList).\(index)",
                 attributes: .hidden,
             )

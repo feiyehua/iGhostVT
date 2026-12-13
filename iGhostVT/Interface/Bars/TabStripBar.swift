@@ -653,7 +653,7 @@ private struct TabChip: View {
                 }
                 .accessibilityLabel("Close Tab")
             #else
-                TabCloseButton(symbol: lift?.trailingSymbol ?? "xmark", onClose: onClose)
+                StripTabCloseButton(symbol: lift?.trailingSymbol ?? "xmark", onClose: onClose)
                     .frame(width: Self.closeTargetWidth, height: TabStripBar.controlSize)
             #endif
         }
@@ -676,7 +676,7 @@ private struct TabChip: View {
 }
 
 #if !targetEnvironment(macCatalyst)
-    private struct TabCloseButton: UIViewRepresentable {
+    private struct StripTabCloseButton: UIViewRepresentable {
         let symbol: String
         let onClose: () -> Void
 

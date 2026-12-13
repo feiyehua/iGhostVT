@@ -7,10 +7,7 @@ import SwiftUI
 
 #if targetEnvironment(macCatalyst)
 
-    /// A Mac table's frame: the content on the text background, a hairline
-    /// border, rows that alternate their fill. The panes that list many
-    /// things (shortcuts, licenses) draw their rows in one of these rather
-    /// than as an iOS grouped list.
+    /// Bordered Mac-style table container on `systemBackground`.
     struct MacTableFrame<Content: View>: View {
         @ViewBuilder let content: () -> Content
 
@@ -25,23 +22,16 @@ import SwiftUI
         }
     }
 
-    /// The fill of the row at `index`: every other row is tinted.
+    /// Alternating row fill for Mac settings tables.
     enum MacTableStripe {
         static func color(_ index: Int) -> Color {
             index.isMultiple(of: 2) ? .clear : Color(.secondarySystemBackground).opacity(0.6)
         }
     }
 
-    private func stripe(_ index: Int) -> Color {
-        MacTableStripe.color(index)
-    }
-
-    /// Every shortcut as a table row: a checkmark column (on or off), what
-    /// the shortcut does, and its keys — grouped the way the menu groups
-    /// them. Unchecked, the key reaches the program in the terminal.
+    /// Table of shortcuts grouped by menu section; unchecked keys pass through to the terminal.
     struct MacShortcutsPane: View {
-        /// Flipped on every change so the rows re-read UserDefaults.
-        @State private var revision = 0
+        @StateObject private var model = MacShortcutsModel()
 
         var body: some View {
             VStack(alignment: .leading, spacing: DS.Padding.m) {
@@ -58,47 +48,109 @@ import SwiftUI
                                 let shortcuts = KeyShortcuts.listed(in: group)
                                 ForEach(Array(shortcuts.enumerated()), id: \.element.id) { index, shortcut in
                                     row(shortcut)
-                                        .background(stripe(index))
+                                        .background(MacTableStripe.color(index))
                                 }
                             }
                         }
                         .padding(.bottom, DS.Padding.s)
                     }
                 }
-                MacSettingsNote(
-                    "A shortcut that is off hands its key to the program running in the terminal. Escape always reaches the terminal.",
-                )
+                HStack(alignment: .top, spacing: DS.Padding.m) {
+                    status
+                    Spacer(minLength: DS.Padding.m)
+                    Button("Restore Defaults") {
+                        model.restoreDefaults()
+                    }
+                }
             }
             .padding(DS.Padding.xl)
+            .onAppear {
+                model.refreshTakenKeys()
+            }
+            .onReceive(NotificationCenter.default.publisher(for: MacShortcutsModel.appBecameActive)) { _ in
+                model.refreshTakenKeys()
+            }
+            .onDisappear {
+                model.stopRecording()
+            }
+        }
+
+        @ViewBuilder
+        private var status: some View {
+            if let notice = model.notice {
+                HStack(alignment: .firstTextBaseline, spacing: DS.Padding.xs) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundColor(.yellow)
+                    Text(verbatim: notice)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .font(DS.Font.detail)
+            } else if let recording = model.recording {
+                Text("Press the keys for “\(recording.title)”. Escape cancels.")
+                    .font(DS.Font.detail)
+                    .foregroundColor(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                MacSettingsNote("Click keys to change them.")
+            }
         }
 
         private func row(_ shortcut: KeyShortcut) -> some View {
-            let isOn = { _ = revision; return shortcut.isEnabled }()
-            return Button {
-                KeyShortcuts.setEnabled(!isOn, for: shortcut)
-                revision += 1
-            } label: {
-                HStack(spacing: DS.Padding.m) {
-                    MacCheckboxBox(isOn: isOn)
-                    Text(shortcut.title)
-                        .foregroundColor(.primary)
-                    Spacer(minLength: DS.Padding.m)
-                    Text(verbatim: shortcut.display)
-                        .font(.system(.body, design: .rounded))
-                        .foregroundColor(.secondary)
+            let isOn = shortcut.isEnabled
+            return HStack(spacing: DS.Padding.m) {
+                Button {
+                    model.toggle(shortcut)
+                } label: {
+                    HStack(spacing: DS.Padding.m) {
+                        MacCheckboxBox(isOn: isOn)
+                        Text(shortcut.title)
+                            .foregroundColor(.primary)
+                        Spacer(minLength: DS.Padding.m)
+                    }
+                    .contentShape(Rectangle())
                 }
-                .padding(.horizontal, DS.Padding.m)
-                .padding(.vertical, DS.Padding.xs + 2)
-                .contentShape(Rectangle())
+                .buttonStyle(.plain)
+                .accessibilityElement(children: .combine)
+                .accessibilityAddTraits(isOn ? [.isSelected] : [])
+                if shortcut.isCustomized {
+                    MacInlineIconButton(symbol: "arrow.uturn.backward", label: "Restore Default") {
+                        model.restoreDefault(shortcut)
+                    }
+                }
+                if let warning = model.warning(for: shortcut) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundColor(.yellow)
+                        .help(warning)
+                        .accessibilityLabel(Text(verbatim: warning))
+                }
+                keys(of: shortcut, isOn: isOn)
+            }
+            .padding(.horizontal, DS.Padding.m)
+            .padding(.vertical, DS.Padding.xs)
+        }
+
+        private func keys(of shortcut: KeyShortcut, isOn: Bool) -> some View {
+            let isRecording = model.isRecording(shortcut)
+            let shape = RoundedRectangle(cornerRadius: DS.Radius.s, style: .continuous)
+            return Button {
+                model.record(shortcut)
+            } label: {
+                Text(verbatim: isRecording ? String(localized: "Type Shortcut") : shortcut.display)
+                    .font(.system(.body, design: .rounded))
+                    .foregroundColor(isRecording ? .accentColor : isOn ? .primary : .secondary)
+                    .padding(.horizontal, DS.Padding.s)
+                    .padding(.vertical, 2)
+                    .frame(minWidth: 56)
+                    .background(shape.fill(Color.primary.opacity(0.06)))
+                    .overlay(shape.strokeBorder(isRecording ? Color.accentColor : .clear, lineWidth: 1.5))
+                    .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
-            .accessibilityElement(children: .combine)
-            .accessibilityAddTraits(isOn ? [.isSelected] : [])
+            .accessibilityLabel(Text(verbatim: "\(shortcut.title) \(shortcut.display)"))
         }
     }
 
-    /// Every license the app ships under: the components in a table on the
-    /// leading side, the selected one's text beside it.
+    /// Master-detail license browser for the Mac About pane.
     struct MacLicensesBrowser: View {
         @State private var selectedID: String? = LicenseCatalog.entries.first?.id
 
@@ -148,7 +200,7 @@ import SwiftUI
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .padding(.horizontal, DS.Padding.m)
                 .padding(.vertical, DS.Padding.xs + 2)
-                .background(isSelected ? Color.accentColor : stripe(index))
+                .background(isSelected ? Color.accentColor : MacTableStripe.color(index))
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
@@ -158,56 +210,19 @@ import SwiftUI
         }
     }
 
-    /// The user's own ghostty lines in an editor, and the whole file every
-    /// new terminal opens with under it — the iPad page's two sections, laid
-    /// out as a Mac pane.
+    /// Mac pane for editing custom Ghostty lines and previewing the rendered config.
     struct MacConfigurationPane: View {
-        @AppStorage(GhosttyAppConfiguration.customConfigurationKey) private var customConfiguration = ""
-        @ObservedObject private var theme = AppTheme.shared
-        @AppStorage(TerminalFontSize.key) private var terminalFontSize = TerminalFontSize.default
-        @Environment(\.colorScheme) private var colorScheme
-
         var body: some View {
             VStack(alignment: .leading, spacing: DS.Padding.m) {
                 Text("Custom Configuration")
                     .font(DS.Font.labelEmphasis)
                 MacTableFrame {
-                    // `TextEditor` has no switch for smart quotes and dashes,
-                    // so the binding straightens them as they arrive.
-                    TextEditor(text: Binding(
-                        get: { customConfiguration },
-                        set: { customConfiguration = GhosttyAppConfiguration.straighteningPunctuation($0) },
-                    ))
-                    .font(.system(.footnote, design: .monospaced))
-                    .disableAutocorrection(true)
-                    .padding(DS.Padding.xs)
-                    .overlay(alignment: .topLeading) {
-                        if customConfiguration.isEmpty {
-                            // Config syntax, not copy: the same on every locale.
-                            Text(verbatim: "cursor-style = bar\nfont-thicken = false")
-                                .font(.system(.footnote, design: .monospaced))
-                                .foregroundColor(Color(.placeholderText))
-                                .padding(.top, 8 + DS.Padding.xs)
-                                .padding(.leading, 5 + DS.Padding.xs)
-                                .allowsHitTesting(false)
-                                .accessibilityHidden(true)
-                        }
-                    }
-                    .accessibilityLabel("Custom Configuration")
+                    CustomConfigurationEditor(inset: DS.Padding.xs)
                 }
                 .frame(height: 110)
                 MacSettingsNote("Only new tabs load the changed configuration.")
                 MacTableFrame {
-                    // The header stays; only the lines scroll.
-                    ConfigurationFileView(
-                        contents: GhosttyAppConfiguration.renderedConfig(
-                            for: colorScheme == .dark ? .dark : .light,
-                        ),
-                        scrollsLines: true,
-                    )
-                    // `terminalFontSize` and `theme` are what the file is
-                    // made of; a read here re-renders on their change.
-                    .id("\(terminalFontSize)-\(theme.selection.lightName ?? "")-\(theme.selection.darkName ?? "")")
+                    RenderedConfigurationView(scrollsLines: true)
                 }
             }
             .padding(DS.Padding.xl)

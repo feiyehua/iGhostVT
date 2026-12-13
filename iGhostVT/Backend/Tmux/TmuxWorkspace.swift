@@ -705,7 +705,7 @@
                 fontSize: fontSize,
                 scrollBehavior: SmoothScrolling.behavior,
             )
-            terminal.onOpenURL = { link, _ in TerminalLinkOpener.open(link) }
+            terminal.onOpenURL = { link, _ in TerminalTab.openLink(link) }
             terminal.makePlatformView = { [weak self] in
                 let view = LockableTerminalView(frame: .zero)
                 view.applyTabLock(self?.tabLock)

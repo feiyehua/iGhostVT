@@ -6,12 +6,7 @@
 import SwiftUI
 import WidgetKit
 
-/// The lock screen card: one header line — the ghost, the name, and the
-/// counts in a single phrase — and a row per session saying what it is
-/// running and where. A card that only counted spent its height on a big
-/// number and a status bar that, with one session, was always full.
-///
-/// Rendered on the lock screen only; the island has its own trimmed rendition.
+/// Lock Screen Live Activity card: summary header, optional remote-access row, and up to 3 session rows.
 @available(iOS 16.2, *)
 struct LockScreenView: View {
     @Environment(\.colorScheme) private var colorScheme
@@ -33,11 +28,9 @@ struct LockScreenView: View {
         .activitySystemActionForegroundColor(Palette.accent)
     }
 
-    /// The lock screen's card keeps to about the height the old one had.
     private static let rowLimit = 3
 }
 
-/// The ghost, the name, and the counts phrase trailing in the dim style.
 @available(iOS 16.2, *)
 struct SummaryHeader: View {
     let state: TerminalSessionAttributes.ContentState
@@ -65,8 +58,6 @@ struct SummaryHeader: View {
     }
 }
 
-/// Remote access is on: what this device is called to the others, and who
-/// is connected — the reason the activity is up with no session at all.
 @available(iOS 16.2, *)
 struct RemoteAccessLine: View {
     let remote: TerminalSessionAttributes.RemoteAccess
@@ -108,8 +99,6 @@ struct RemoteAccessLine: View {
     }
 }
 
-/// One line per listed session — its status dot, the program in front, and
-/// the directory — then how many more there are past the last row.
 @available(iOS 16.2, *)
 struct SessionRows: View {
     let state: TerminalSessionAttributes.ContentState
@@ -137,31 +126,222 @@ private struct SessionRow: View {
     let session: TerminalSessionAttributes.Session
 
     /// The dot and its gap, so the "more" line can start where names do.
-    static let dotColumn: CGFloat = 8 + Spacing.line
+    static let dotColumn: CGFloat = SessionRowMetrics.dotWidth + SessionRowMetrics.gap
 
     var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: Spacing.line) {
+        SessionRowLayout {
             Circle()
                 .fill(session.status.color)
-                .frame(width: 8, height: 8)
+                .frame(width: SessionRowMetrics.dotWidth, height: SessionRowMetrics.dotWidth)
                 .accessibilityHidden(true)
             // Every name at one weight: a bold one read as a heading, not
             // as the tab in front.
             Text(verbatim: session.name)
                 .font(.subheadline)
                 .lineLimit(1)
-                .layoutPriority(1)
-            Spacer(minLength: Spacing.line)
             if !session.directoryName.isEmpty {
-                Text(verbatim: session.directoryName)
-                    .font(.footnote.monospaced())
-                    .opacity(0.5)
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+                CollapsibleDirectorySlot {
+                    Text(verbatim: session.directoryName)
+                        .font(.footnote.monospaced())
+                        .opacity(0.5)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
             }
         }
         .accessibilityElement(children: .combine)
         .accessibilityAddTraits(session.isActive ? .isSelected : [])
+    }
+}
+
+/// Single-pass elastic 65% / 35% row layout backed by `SessionRowMetrics`.
+@available(iOS 16.2, *)
+private struct SessionRowLayout: Layout {
+    private struct Measurement {
+        let dot: ViewDimensions
+        let title: ViewDimensions
+        let directory: ViewDimensions?
+        let titleProposal: ProposedViewSize
+        let directoryProposal: ProposedViewSize?
+
+        var baseline: CGFloat {
+            max(dot[.firstTextBaseline], max(title[.firstTextBaseline], directory?[.firstTextBaseline] ?? 0))
+        }
+
+        var height: CGFloat {
+            let dotDescent = dot.height - dot[.firstTextBaseline]
+            let titleDescent = title.height - title[.firstTextBaseline]
+            let dirDescent = directory.map { $0.height - $0[.firstTextBaseline] } ?? 0
+            return baseline + max(dotDescent, max(titleDescent, dirDescent))
+        }
+    }
+
+    func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache _: inout (),
+    ) -> CGSize {
+        guard subviews.count >= 2 else { return .zero }
+        guard let proposedWidth = proposal.width, proposedWidth.isFinite else {
+            let directory = subviews.count > 2 ? subviews[2] : nil
+            let titleIdeal = subviews[1].sizeThatFits(.unspecified).width
+            let directoryIdeal = directory?.sizeThatFits(.unspecified).width
+            let measurement = Measurement(
+                dot: subviews[0].dimensions(in: .unspecified),
+                title: subviews[1].dimensions(in: .unspecified),
+                directory: directory?.dimensions(in: .unspecified),
+                titleProposal: .unspecified,
+                directoryProposal: directory != nil ? .unspecified : nil,
+            )
+            let idealWidth = SessionRowMetrics.dotWidth + SessionRowMetrics.gap + titleIdeal
+                + (directoryIdeal.map { SessionRowMetrics.gap + $0 } ?? 0)
+            return CGSize(width: idealWidth, height: measurement.height)
+        }
+        guard let measurement = measure(width: proposedWidth, subviews: subviews) else { return .zero }
+        return CGSize(width: proposedWidth, height: measurement.height)
+    }
+
+    func placeSubviews(
+        in bounds: CGRect,
+        proposal _: ProposedViewSize,
+        subviews: Subviews,
+        cache _: inout (),
+    ) {
+        guard let measurement = measure(width: bounds.width, subviews: subviews) else { return }
+        let baseline = measurement.baseline
+        subviews[0].place(
+            at: CGPoint(x: bounds.minX, y: bounds.minY + baseline - measurement.dot[.firstTextBaseline]),
+            anchor: .topLeading,
+            proposal: .unspecified,
+        )
+        subviews[1].place(
+            at: CGPoint(
+                x: bounds.minX + SessionRowMetrics.dotWidth + SessionRowMetrics.gap,
+                y: bounds.minY + baseline - measurement.title[.firstTextBaseline],
+            ),
+            anchor: .topLeading,
+            proposal: measurement.titleProposal,
+        )
+        if subviews.count > 2 {
+            let directory = subviews[2]
+            if let dirProposal = measurement.directoryProposal, let dirDims = measurement.directory {
+                directory.place(
+                    at: CGPoint(x: bounds.maxX, y: bounds.minY + baseline - dirDims[.firstTextBaseline]),
+                    anchor: .topTrailing,
+                    proposal: dirProposal,
+                )
+            } else {
+                directory.place(at: bounds.origin, anchor: .topLeading, proposal: .zero)
+            }
+        }
+    }
+
+    func explicitAlignment(
+        of guide: VerticalAlignment,
+        in bounds: CGRect,
+        proposal _: ProposedViewSize,
+        subviews: Subviews,
+        cache _: inout (),
+    ) -> CGFloat? {
+        guard guide == .firstTextBaseline || guide == .lastTextBaseline,
+              let measurement = measure(width: bounds.width, subviews: subviews)
+        else { return nil }
+        return bounds.minY + measurement.baseline
+    }
+
+    private func measure(width: CGFloat, subviews: Subviews) -> Measurement? {
+        guard subviews.count >= 2 else { return nil }
+        let dot = subviews[0]
+        let title = subviews[1]
+        let directory = subviews.count > 2 ? subviews[2] : nil
+
+        let titleIdeal = title.sizeThatFits(.unspecified).width
+        let directoryIdeal = directory?.sizeThatFits(.unspecified).width
+        let allocation = SessionRowMetrics.allocate(
+            rowWidth: width,
+            titleIdealWidth: titleIdeal,
+            directoryIdealWidth: directoryIdeal,
+        )
+        let titleProposal = proposalForText(allocated: allocation.titleWidth, ideal: titleIdeal)
+        let dirProposal: ProposedViewSize? = if let directoryIdeal, allocation.showsDirectory {
+            proposalForText(allocated: allocation.directoryWidth, ideal: directoryIdeal)
+        } else {
+            nil
+        }
+        return Measurement(
+            dot: dot.dimensions(in: .unspecified),
+            title: title.dimensions(in: titleProposal),
+            directory: dirProposal.flatMap { directory?.dimensions(in: $0) },
+            titleProposal: titleProposal,
+            directoryProposal: dirProposal,
+        )
+    }
+
+    private func proposalForText(allocated: CGFloat, ideal: CGFloat) -> ProposedViewSize {
+        allocated >= ideal ? .unspecified : ProposedViewSize(width: max(0, allocated), height: nil)
+    }
+}
+
+/// Clips a trailing directory label to zero size when `SessionRowLayout`
+/// hides it at narrow widths. A bare `Text` proposed `.zero` still draws its
+/// ellipsis outside the zero frame, so the slot collapses its layout box to
+/// `.zero` and clips to it.
+@available(iOS 16.2, *)
+private struct CollapsibleDirectorySlot<Content: View>: View {
+    @ViewBuilder let content: Content
+
+    var body: some View {
+        CollapsibleSlotLayout {
+            content
+        }
+        .clipped()
+    }
+}
+
+@available(iOS 16.2, *)
+private struct CollapsibleSlotLayout: Layout {
+    func sizeThatFits(
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache _: inout (),
+    ) -> CGSize {
+        guard let child = subviews.first else {
+            return .zero
+        }
+        if proposal.width == 0, proposal.height == 0 {
+            return .zero
+        }
+        return child.sizeThatFits(proposal)
+    }
+
+    func placeSubviews(
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache _: inout (),
+    ) {
+        guard let child = subviews.first else {
+            return
+        }
+        if bounds.width <= 0 || bounds.height <= 0 {
+            child.place(at: bounds.origin, anchor: .topLeading, proposal: .zero)
+            return
+        }
+        child.place(at: bounds.origin, anchor: .topLeading, proposal: proposal)
+    }
+
+    func explicitAlignment(
+        of guide: VerticalAlignment,
+        in bounds: CGRect,
+        proposal: ProposedViewSize,
+        subviews: Subviews,
+        cache _: inout (),
+    ) -> CGFloat? {
+        guard let child = subviews.first, bounds.width > 0, bounds.height > 0 else {
+            return nil
+        }
+        let dims = child.dimensions(in: proposal)
+        return bounds.minY + dims[guide]
     }
 }
 
@@ -209,26 +389,13 @@ extension TerminalSessionAttributes.Session.Status {
     }
 }
 
-/// What the card and the island derive from the payload. The counts
-/// describe the listed sessions — the payload carries no status for
-/// overflowed or detached ones.
 @available(iOS 16.2, *)
 extension TerminalSessionAttributes.ContentState {
-    var liveCount: Int {
-        sessions.filter { $0.status == .live }.count
-    }
-
-    var startingCount: Int {
-        sessions.filter { $0.status == .starting }.count
-    }
-
-    var failedCount: Int {
-        sessions.filter { $0.status == .failed }.count
-    }
-
-    /// "5 live · 1 starting · 1 detached", skipping empty groups; nil when
-    /// there is nothing at all.
+    /// "5 live · 1 starting · 1 detached", skipping empty groups; nil when empty.
     var summaryLine: String? {
+        let liveCount = sessions.filter { $0.status == .live }.count
+        let startingCount = sessions.filter { $0.status == .starting }.count
+        let failedCount = sessions.filter { $0.status == .failed }.count
         var parts: [String] = []
         if liveCount > 0 {
             parts.append(String(localized: "\(liveCount) live", comment: "Sessions with a running shell"))
@@ -288,10 +455,6 @@ extension TerminalSessionAttributes.ContentState {
             detachedCount: 0,
         )
 
-        /// `typical`, a moment later — the same two sessions, a third one
-        /// opening and one failed, more of them past the row cap. The overlap
-        /// lets the canvas demonstrate the transition: the counts roll and
-        /// the rows reorder.
         static let crowded = TerminalSessionAttributes.ContentState(
             sessions: [
                 .init(
